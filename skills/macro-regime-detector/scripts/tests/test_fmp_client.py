@@ -297,3 +297,70 @@ class TestHasUsableHistory:
         from fmp_client import _has_usable_history
 
         assert _has_usable_history({"historical": [{"date": "2026-04-29"}]}) is True
+
+
+class TestYFinanceIncompleteLatestBar:
+    """Yahoo sometimes serves the latest session with an empty close (NaN) for
+    hours after the close. That bar must be dropped, with a warning, so the
+    series ends at the previous complete session instead of failing whole."""
+
+    @patch.object(FMPClient, "_request_with_fallback", return_value=None)
+    def test_trailing_nan_close_is_dropped_with_warning(self, _mock_fmp, capsys):
+        client = _make_client()
+        fake_df = _FakeDF(
+            [
+                _row("2026-12-18", 1.0, 2.0, 0.5, 1.5, 100),
+                _row("2026-12-21", 1.5, 2.5, 1.0, 2.0, 200),
+                _row("2026-12-22", 2.0, 3.0, 1.5, float("nan"), 300),
+            ]
+        )
+        fake_yf = MagicMock()
+        fake_yf.download.return_value = fake_df
+
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            result = client.get_historical_prices("RSP", days=10)
+
+        hist = result["historical"]
+        assert [b["date"] for b in hist] == ["2026-12-21", "2026-12-18"]
+        assert hist[0]["close"] == 2.0
+        err = capsys.readouterr().err
+        assert "RSP" in err and "2026-12-22" in err and "2026-12-21" in err
+
+    @patch.object(FMPClient, "_request_with_fallback", return_value=None)
+    def test_trailing_nan_volume_is_dropped(self, _mock_fmp):
+        client = _make_client()
+        fake_df = _FakeDF(
+            [
+                _row("2026-12-21", 1.5, 2.5, 1.0, 2.0, 200),
+                _row("2026-12-22", 2.0, 3.0, 1.5, 2.5, float("nan")),
+            ]
+        )
+        fake_yf = MagicMock()
+        fake_yf.download.return_value = fake_df
+
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            result = client.get_historical_prices("RSP", days=10)
+
+        assert [b["date"] for b in result["historical"]] == ["2026-12-21"]
+
+    @patch.object(FMPClient, "_request_with_fallback", return_value=None)
+    def test_interior_nan_close_is_kept_for_downstream_validation(self, _mock_fmp):
+        """Only the trailing bar is trimmed; a gap inside the series is left
+        in place so the detector's validation still fails closed."""
+        client = _make_client()
+        fake_df = _FakeDF(
+            [
+                _row("2026-12-18", 1.0, 2.0, 0.5, 1.5, 100),
+                _row("2026-12-21", 1.5, 2.5, 1.0, float("nan"), 200),
+                _row("2026-12-22", 2.0, 3.0, 1.5, 2.5, 300),
+            ]
+        )
+        fake_yf = MagicMock()
+        fake_yf.download.return_value = fake_df
+
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            result = client.get_historical_prices("RSP", days=10)
+
+        hist = result["historical"]
+        assert [b["date"] for b in hist] == ["2026-12-22", "2026-12-21", "2026-12-18"]
+        assert hist[1]["close"] != hist[1]["close"]  # NaN preserved
