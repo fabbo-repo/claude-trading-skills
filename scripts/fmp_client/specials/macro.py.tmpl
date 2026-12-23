@@ -13,6 +13,7 @@ Features:
 - Treasury rates endpoint support
 """
 
+import math
 import os
 import re
 import sys
@@ -140,6 +141,36 @@ def _normalize_eod_flat_list(data, symbols_str: str, limit: Optional[int] = None
     if limit is not None and limit > 0:
         historical = historical[:limit]
     return {"symbol": matched_symbol or symbols_str, "historical": historical}
+
+
+def _is_finite_number(value) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _trim_incomplete_latest_bars(bars: list[dict], symbol: str) -> list[dict]:
+    """Drop trailing yfinance bars whose price or volume is not a finite number.
+
+    Yahoo can serve the latest session with an empty close (NaN) for hours
+    after the close. Dropping that bar leaves the series ending at the previous
+    complete session, with a warning, instead of the whole series being
+    rejected downstream. Gaps inside the series are left in place so bar
+    validation still fails closed. ``bars`` is ascending by date.
+    """
+    dropped = []
+    while bars and not all(
+        _is_finite_number(bars[-1][key]) for key in ("open", "high", "low", "close", "volume")
+    ):
+        dropped.append(bars.pop()["date"])
+    if dropped and bars:
+        print(
+            f"WARNING: yfinance returned an incomplete bar for {symbol} on "
+            f"{', '.join(reversed(dropped))}; using data through {bars[-1]['date']}",
+            file=sys.stderr,
+        )
+    return bars
 
 
 def _has_usable_history(data) -> bool:
@@ -359,11 +390,14 @@ class FMPClient:
                         "close": close,
                         # auto_adjust=True -> Close is already adjusted.
                         "adjClose": close,
-                        "volume": int(row["Volume"]),
+                        "volume": row["Volume"],
                     }
                 )
+            historical = _trim_incomplete_latest_bars(historical, symbol)
             if not historical:
                 return None
+            for bar in historical:
+                bar["volume"] = int(bar["volume"])
             # yfinance returns ascending; FMP contract is most-recent-first.
             historical.reverse()
             return {"symbol": symbol, "historical": historical[:days]}
